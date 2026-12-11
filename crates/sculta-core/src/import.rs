@@ -2,11 +2,12 @@
 //! Designed for fast, deterministic headless server item processing & CAD round-tripping.
 
 use crate::math::{Aabb, Vec3};
-use crate::mesh::{Material, PolyMesh};
+use crate::mesh::{Material, PolyMesh, Texture};
 use serde_json::Value;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMPORT_FACES: usize = 200_000;
@@ -437,6 +438,135 @@ fn is_helper_node(name: &str) -> bool {
     })
 }
 
+/// Optional per-vertex `TEXCOORD_0` (glTF 2.0 "Vertex Attributes": VEC2 as float32, unorm8 or unorm16),
+/// flipped to Sculta's V-up convention so the GLB writer's `1 - v` gives back the file's values.
+/// A layout this reader does not handle (another type, a count that is not POSITION's, no bufferView) drops the UVs.
+fn read_texcoord0(
+    prim: &Value,
+    accessors: &[Value],
+    buffer_views: &[Value],
+    bin: &[u8],
+    pos_count: usize,
+) -> Result<Option<Vec<[f32; 2]>>, String> {
+    let Some(acc_i) = prim.get("attributes").and_then(|a| a.get("TEXCOORD_0")).and_then(|v| v.as_u64()) else {
+        return Ok(None);
+    };
+    let acc = accessors.get(acc_i as usize).ok_or("GLB TEXCOORD_0 accessor OOB")?;
+    // No bufferView means zeros or sparse data (glTF 2.0 "Accessors"): nothing worth keeping.
+    let Some(bv_i) = acc.get("bufferView").and_then(|v| v.as_u64()) else {
+        return Ok(None);
+    };
+    let bv = buffer_views.get(bv_i as usize).ok_or("GLB TEXCOORD_0 bufferView OOB")?;
+    let count = usize::try_from(acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+        .map_err(|_| "GLB TEXCOORD_0 count overflow")?;
+    let normalized = acc.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false);
+    let comp_sz: usize = match (acc.get("componentType").and_then(|v| v.as_u64()), normalized) {
+        (Some(5126), _) => 4,
+        (Some(5121), true) => 1,
+        (Some(5123), true) => 2,
+        _ => return Ok(None),
+    };
+    if count != pos_count || acc.get("type").and_then(|v| v.as_str()) != Some("VEC2") {
+        return Ok(None);
+    }
+    let elem_sz = 2 * comp_sz;
+    let bv_off = usize::try_from(bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
+        .map_err(|_| "GLB TEXCOORD_0 bufferView offset overflow")?;
+    let acc_off = usize::try_from(acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
+        .map_err(|_| "GLB TEXCOORD_0 accessor offset overflow")?;
+    let off = bv_off.checked_add(acc_off).ok_or("GLB TEXCOORD_0 offset overflow")?;
+    let stride = usize::try_from(bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(elem_sz as u64))
+        .map_err(|_| "GLB TEXCOORD_0 stride overflow")?;
+    let end = count
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(stride))
+        .and_then(|span| off.checked_add(span))
+        .and_then(|e| e.checked_add(elem_sz));
+    if stride < elem_sz || end.is_none_or(|e| e > bin.len()) {
+        return Ok(None);
+    }
+    let comp = |o: usize| -> f32 {
+        match comp_sz {
+            1 => bin[o] as f32 / 255.0,
+            2 => u16::from_le_bytes([bin[o], bin[o + 1]]) as f32 / 65535.0,
+            _ => {
+                let v = f32::from_le_bytes([bin[o], bin[o + 1], bin[o + 2], bin[o + 3]]);
+                if v.is_finite() { v } else { 0.0 }
+            }
+        }
+    };
+    Ok(Some(
+        (0..count)
+            .map(|i| {
+                let base = off + i * stride;
+                [comp(base), 1.0 - comp(base + comp_sz)]
+            })
+            .collect(),
+    ))
+}
+
+/// An image's media type and encoded bytes.
+type ImageBytes = (&'static str, Arc<[u8]>);
+
+/// The glTF images read so far (media type and bytes, or None when one cannot be kept), and
+/// how many more image bytes may be copied: never more than the binary chunk holds, however
+/// many images point at the same bytes.
+struct ImageCache {
+    images: HashMap<usize, Option<ImageBytes>>,
+    budget: usize,
+}
+
+/// The image a glTF `textureInfo` points at, kept as its PNG or JPEG bytes with its sampler.
+/// Dropped (None) when it samples another UV set than `TEXCOORD_0`, lives outside the GLB
+/// binary chunk, or is not PNG or JPEG. `images` keeps one shared copy per glTF image.
+fn read_texture(
+    info: Option<&Value>,
+    gltf: &Value,
+    buffer_views: &[Value],
+    bin: &[u8],
+    cache: &mut ImageCache,
+) -> Option<Texture> {
+    let info = info?;
+    if info.get("texCoord").and_then(Value::as_u64).unwrap_or(0) != 0 {
+        return None;
+    }
+    let tex = gltf.get("textures")?.get(usize::try_from(info.get("index")?.as_u64()?).ok()?)?;
+    let src = usize::try_from(tex.get("source")?.as_u64()?).ok()?;
+    let img = gltf.get("images")?.get(src)?;
+    let budget = &mut cache.budget;
+    let (mime, data) = cache
+        .images
+        .entry(src)
+        .or_insert_with(|| {
+            let bv = buffer_views.get(usize::try_from(img.get("bufferView")?.as_u64()?).ok()?)?;
+            let off = usize::try_from(bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0)).ok()?;
+            let len = usize::try_from(bv.get("byteLength")?.as_u64()?).ok()?;
+            let bytes = bin.get(off..off.checked_add(len)?)?;
+            // glTF 2.0 "Images": the first bytes identify the format.
+            let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "image/png"
+            } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                "image/jpeg"
+            } else {
+                return None;
+            };
+            *budget = budget.checked_sub(bytes.len())?;
+            Some((mime, Arc::from(bytes)))
+        })
+        .clone()?;
+    let sampler = tex
+        .get("sampler")
+        .and_then(Value::as_u64)
+        .and_then(|i| gltf.get("samplers")?.get(usize::try_from(i).ok()?))
+        .map(|s| {
+            ["magFilter", "minFilter", "wrapS", "wrapT"]
+                .map(|k| s.get(k).and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()).unwrap_or(0))
+        })
+        .unwrap_or([0; 4]);
+    let name = img.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    Some(Texture { name, mime, data, sampler })
+}
+
 fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
@@ -602,6 +732,7 @@ fn read_glb_geometry(
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut weld_quant: Option<f64> = None;
     let mut mat_map: HashMap<usize, u16> = HashMap::new();
+    let mut images = ImageCache { images: HashMap::new(), budget: bin.len() };
 
     let mut parts = Vec::new();
     let mut names = HashSet::new();
@@ -767,6 +898,8 @@ fn read_glb_geometry(
                 None
             };
 
+            let local_uvs = read_texcoord0(prim, accessors, buffer_views, bin, pos_count)?;
+
             // Optional PBR material
             let mat_slot: Option<u16> = prim
                 .get("material")
@@ -830,6 +963,9 @@ fn read_glb_geometry(
                     if out.materials.is_empty() {
                         out.materials.push(Material::default());
                     }
+                    let base_color_tex =
+                        read_texture(pbr.and_then(|p| p.get("baseColorTexture")), &gltf, buffer_views, bin, &mut images);
+                    let emissive_tex = read_texture(mval.get("emissiveTexture"), &gltf, buffer_views, bin, &mut images);
                     let slot = out.materials.len() as u16;
                     out.materials.push(Material {
                         name,
@@ -841,6 +977,8 @@ fn read_glb_geometry(
                         transmission,
                         ior,
                         double_sided,
+                        base_color_tex,
+                        emissive_tex,
                     });
                     mat_map.insert(mi, slot);
                     Some(slot)
@@ -909,6 +1047,9 @@ fn read_glb_geometry(
                     }
                     if let Some(ref cols) = local_colors {
                         out.faces[fi].colors = vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]];
+                    }
+                    if let Some(ref uvs) = local_uvs {
+                        out.faces[fi].uvs = vec![uvs[col_ord[0]], uvs[col_ord[1]], uvs[col_ord[2]]];
                     }
                 }
             }

@@ -2747,7 +2747,7 @@ impl<'a> Parser<'a> {
                     0
                 } else {
                     let s = whole_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, &ctx)?;
-                    if !(all_same_k && s == k0 && k0 < 16) {
+                    if !all_same_k {
                         warn_if_clamped(self.scene, "loft", "segs", s, 8, 128);
                     }
                     s
@@ -3526,6 +3526,7 @@ impl<'a> Parser<'a> {
                     transmission: transmission.clamp(0.0, 1.0),
                     ior: ior.clamp(1.0, 3.0),
                     double_sided,
+                    ..Default::default()
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
